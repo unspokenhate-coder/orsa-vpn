@@ -1,0 +1,58 @@
+name: Deploy Hysteria2 VPN Server
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'Action to perform'
+        required: true
+        default: 'install'
+        type: choice
+        options:
+          - install
+          - restart
+          - status
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Deploy Hysteria2 via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          password: ${{ secrets.SSH_PASS }}
+          script: |
+            set -e
+
+            ACTION="${{ github.event.inputs.action }}"
+
+            if [ "$ACTION" = "status" ]; then
+              echo "=== Hysteria2 Status ==="
+              systemctl status hysteria2 --no-pager || true
+              echo ""
+              echo "=== Last 20 log lines ==="
+              journalctl -u hysteria2 -n 20 --no-pager || true
+              exit 0
+            fi
+
+            if [ "$ACTION" = "restart" ]; then
+              systemctl restart hysteria2
+              sleep 2
+              systemctl is-active hysteria2 && echo "Restarted OK" || echo "FAILED to restart"
+              exit 0
+            fi
+
+            # ACTION = install
+            echo "Copying setup script..."
+            mkdir -p /root/orsa-okk/hysteria2
+            # Pull latest version of the repo
+            cd /root/orsa-okk && git pull
+
+            echo "Running Hysteria2 setup..."
+            chmod +x /root/orsa-okk/hysteria2/setup.sh
+            bash /root/orsa-okk/hysteria2/setup.sh

@@ -1,0 +1,113 @@
+name: VLess — Change Port to 28443
+
+on:
+  workflow_dispatch:
+
+jobs:
+  change-port:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Change VLess port via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          password: ${{ secrets.SSH_PASS }}
+          script: |
+            set -e
+            NEW_PORT=28443
+
+            # Ищем конфиг Xray/V2Ray в стандартных местах
+            CONFIG_PATHS=(
+              /usr/local/etc/xray/config.json
+              /etc/xray/config.json
+              /usr/local/etc/v2ray/config.json
+              /etc/v2ray/config.json
+            )
+
+            CONFIG_FILE=""
+            for p in "${CONFIG_PATHS[@]}"; do
+              if [ -f "$p" ]; then
+                CONFIG_FILE="$p"
+                break
+              fi
+            done
+
+            # Если не нашли — ищем по всей системе
+            if [ -z "$CONFIG_FILE" ]; then
+              CONFIG_FILE=$(find /etc /usr/local/etc /opt -name "config.json" 2>/dev/null \
+                | xargs grep -l '"vless"\|"vmess"\|"inbounds"' 2>/dev/null | head -1)
+            fi
+
+            if [ -z "$CONFIG_FILE" ]; then
+              echo "ERROR: VLess/Xray config not found!"
+              echo "Searched: ${CONFIG_PATHS[*]} and system-wide"
+              exit 1
+            fi
+
+            echo "Found config: $CONFIG_FILE"
+
+            # Показываем текущий порт
+            OLD_PORT=$(python3 -c "
+            import json
+            with open('$CONFIG_FILE') as f:
+                cfg = json.load(f)
+            for inbound in cfg.get('inbounds', []):
+                if inbound.get('protocol') in ('vless', 'vmess'):
+                    print(inbound.get('port', 'unknown'))
+                    break
+            " 2>/dev/null || grep -o '"port":[[:space:]]*[0-9]*' "$CONFIG_FILE" | head -1)
+            echo "Current port: $OLD_PORT"
+
+            # Бэкап
+            cp "$CONFIG_FILE" "${CONFIG_FILE}.bak.$(date +%Y%m%d_%H%M%S)"
+            echo "Backup created."
+
+            # Меняем порт через python3
+            python3 -c "
+            import json
+            with open('$CONFIG_FILE') as f:
+                cfg = json.load(f)
+            changed = False
+            for inbound in cfg.get('inbounds', []):
+                if inbound.get('protocol') in ('vless', 'vmess'):
+                    old = inbound.get('port')
+                    inbound['port'] = $NEW_PORT
+                    print(f'Changed inbound [{inbound[\"protocol\"]}] port: {old} -> $NEW_PORT')
+                    changed = True
+            if not changed:
+                raise Exception('No vless/vmess inbound found in config!')
+            with open('$CONFIG_FILE', 'w') as f:
+                json.dump(cfg, f, indent=2, ensure_ascii=False)
+            print('Config saved.')
+            "
+
+            # Открываем новый порт в firewall
+            if command -v ufw &>/dev/null; then
+              ufw allow ${NEW_PORT}/tcp comment "VLess" || true
+              echo "ufw: opened TCP $NEW_PORT"
+            elif command -v firewall-cmd &>/dev/null; then
+              firewall-cmd --permanent --add-port=${NEW_PORT}/tcp || true
+              firewall-cmd --reload || true
+              echo "firewalld: opened TCP $NEW_PORT"
+            fi
+
+            # Перезапускаем сервис
+            if systemctl is-active --quiet xray; then
+              systemctl restart xray
+              sleep 2
+              systemctl is-active xray && echo "xray restarted OK" || (echo "ERROR: xray failed"; journalctl -u xray -n 20 --no-pager; exit 1)
+            elif systemctl is-active --quiet v2ray; then
+              systemctl restart v2ray
+              sleep 2
+              systemctl is-active v2ray && echo "v2ray restarted OK" || (echo "ERROR: v2ray failed"; journalctl -u v2ray -n 20 --no-pager; exit 1)
+            else
+              echo "WARNING: Neither xray nor v2ray service found running."
+              echo "Start manually: systemctl start xray"
+            fi
+
+            echo ""
+            echo "════════════════════════════════════════════"
+            echo "  VLess port changed to: $NEW_PORT (TCP)"
+            echo "  Update your client configs!"
+            echo "════════════════════════════════════════════"
